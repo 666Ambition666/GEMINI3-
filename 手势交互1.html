@@ -1,0 +1,371 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interactive Particle System</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.min.js"></script>
+  <style>
+    body, html {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="container" class="relative w-screen h-screen">
+    <video id="video" class="absolute inset-0 w-full h-full object-cover transform scale-x-[-1]"></video>
+    <canvas id="canvas" class="absolute inset-0 w-full h-full block"></canvas>
+
+    <div id="status-container" class="absolute inset-0 flex items-center justify-center pointer-events-none">
+        <div id="status-box" class="bg-gray-900 bg-opacity-75 text-white p-6 rounded-xl shadow-lg animate-pulse">
+          <p id="status-text" class="text-xl">Initializing...</p>
+        </div>
+    </div>
+
+    <div id="instructions" class="absolute bottom-5 left-5 text-white text-sm bg-black bg-opacity-60 p-3 rounded-lg pointer-events-none font-mono" style="display: none;">
+        <p class="text-cyan-400 font-bold">> INSTRUCTIONS</p>
+        <p>Left Hand (fist): Explode particles</p>
+        <p>Right Hand (1-5 fingers): Change shape</p>
+        <p>Both Hands (distance): Scale shape</p>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      const PARTICLE_COUNT = 15000;
+      const TEXTS = ['HELLO!', '我是lzk', '这是我用ai做的场景交互', '谢谢!'];
+      
+      const container = document.getElementById('container');
+      const videoElement = document.getElementById('video');
+      const canvasElement = document.getElementById('canvas');
+      const statusText = document.getElementById('status-text');
+      const statusContainer = document.getElementById('status-container');
+      const instructions = document.getElementById('instructions');
+
+      let renderer, scene, camera, particles, particleGeometry;
+      let hands, mediaPipeCamera;
+      let animationFrameId = -1;
+      const clock = new THREE.Clock();
+
+      let targetPositions = [];
+      let galaxyPositions = [];
+      let currentPositions = new Float32Array(PARTICLE_COUNT * 3);
+      
+      // State variables
+      let lerpFactor = 0;
+      let targetIndex = 0;
+      let scale = 1;
+
+      function updateStatus(text) {
+        if (statusText) statusText.textContent = text;
+      }
+
+      function initThree() {
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(75, container.clientWidth / container.clientHeight, 0.1, 1000);
+        camera.position.z = 250;
+
+        renderer = new THREE.WebGLRenderer({ canvas: canvasElement, antialias: true, alpha: true });
+        renderer.setSize(container.clientWidth, container.clientHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        
+        window.addEventListener('resize', onWindowResize);
+      }
+
+      function onWindowResize() {
+        camera.aspect = container.clientWidth / container.clientHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(container.clientWidth, container.clientHeight);
+      }
+      
+      function createGlowTexture() {
+          const canvas = document.createElement('canvas');
+          canvas.width = 64;
+          canvas.height = 64;
+          const context = canvas.getContext('2d');
+          const gradient = context.createRadialGradient(
+              canvas.width / 2, canvas.height / 2, 0,
+              canvas.width / 2, canvas.height / 2, canvas.width / 2
+          );
+          gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+          gradient.addColorStop(0.2, 'rgba(255, 255, 255, 1)');
+          gradient.addColorStop(0.4, 'rgba(100, 255, 255, 1)');
+          gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+          context.fillStyle = gradient;
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          
+          return new THREE.CanvasTexture(canvas);
+      }
+
+      async function generateAllTargetPositions() {
+        for (const text of TEXTS) {
+            const positions = await createTextPositions(text, PARTICLE_COUNT);
+            targetPositions.push(positions);
+        }
+        const heartPositions = createHeartPositions(PARTICLE_COUNT);
+        targetPositions.push(heartPositions);
+        galaxyPositions = createGalaxyPositions(PARTICLE_COUNT);
+      }
+      
+      function initParticles() {
+        particleGeometry = new THREE.BufferGeometry();
+        const initialPositions = targetPositions[0] || [];
+
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            currentPositions[i * 3] = initialPositions[i]?.x || 0;
+            currentPositions[i * 3 + 1] = initialPositions[i]?.y || 0;
+            currentPositions[i * 3 + 2] = initialPositions[i]?.z || 0;
+        }
+        
+        particleGeometry.setAttribute('position', new THREE.BufferAttribute(currentPositions, 3));
+
+        const particleMaterial = new THREE.PointsMaterial({
+            color: 0x00ffff,
+            size: 4,
+            map: createGlowTexture(),
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            depthWrite: false, // for better blending
+            sizeAttenuation: true,
+        });
+        
+        particles = new THREE.Points(particleGeometry, particleMaterial);
+        scene.add(particles);
+      }
+
+      function createTextPositions(text, count) {
+        return new Promise(resolve => {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const fontSize = 100;
+            ctx.font = `bold ${fontSize}px sans-serif`;
+
+            const textMetrics = ctx.measureText(text);
+            canvas.width = textMetrics.width;
+            canvas.height = fontSize * 1.2;
+
+            ctx.font = `bold ${fontSize}px sans-serif`;
+            ctx.fillStyle = '#fff';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+
+            const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const availablePoints = [];
+
+            for (let y = 0; y < canvas.height; y++) {
+                for (let x = 0; x < canvas.width; x++) {
+                    if (imageData.data[(y * canvas.width + x) * 4 + 3] > 128) {
+                        availablePoints.push(new THREE.Vector3(x - canvas.width / 2, -y + canvas.height / 2, 0));
+                    }
+                }
+            }
+            
+            const resultPoints = [];
+            if (availablePoints.length === 0) {
+                resolve(Array(count).fill(new THREE.Vector3(0,0,0)));
+                return;
+            }
+            for (let i = 0; i < count; i++) {
+                resultPoints.push(availablePoints[Math.floor(Math.random() * availablePoints.length)]);
+            }
+            resolve(resultPoints);
+        });
+      }
+
+      function createHeartPositions(count) {
+          const points = [];
+          const scale = 10;
+          for (let i = 0; i < count; i++) {
+              const t = Math.random() * 2 * Math.PI;
+              const x = scale * 16 * Math.pow(Math.sin(t), 3);
+              const y = scale * (13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+              const z = (Math.random() - 0.5) * 20;
+              // Add some randomness to fill the shape
+              const r = Math.random() * 5;
+              const angle = Math.random() * 2 * Math.PI;
+              points.push(new THREE.Vector3(x + r * Math.cos(angle), y + r * Math.sin(angle), z));
+          }
+          return points;
+      }
+
+      function createGalaxyPositions(count) {
+          const points = [];
+          const radius = 400;
+          for (let i = 0; i < count; i++) {
+            const r = radius * Math.sqrt(Math.random());
+            const theta = Math.random() * 2 * Math.PI;
+            const x = r * Math.cos(theta) + (Math.random() - 0.5) * 50;
+            const y = r * Math.sin(theta) + (Math.random() - 0.5) * 50;
+            const z = (Math.random() - 0.5) * 200;
+            points.push(new THREE.Vector3(x, y, z));
+          }
+          return points;
+      }
+
+      function initMediaPipe() {
+        hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${file}`,
+        });
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+        });
+        hands.onResults(onHandsResults);
+
+        mediaPipeCamera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({ image: videoElement });
+            },
+            width: 640,
+            height: 480,
+        });
+        mediaPipeCamera.start();
+      }
+
+      function onHandsResults(results) {
+        let isReady = instructions.style.display === 'block';
+
+        if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+            if(isReady) {
+               lerpFactor = 0;
+               scale = 1;
+            }
+            return;
+        }
+
+        if (!isReady) {
+          statusContainer.style.display = 'none';
+          instructions.style.display = 'block';
+        }
+        
+        const [leftHand, rightHand] = getHands(results);
+        
+        if(leftHand) updateLerpFactor(leftHand);
+        else lerpFactor = 0;
+
+        if(rightHand) handleRightHandGesture(rightHand);
+
+        if(leftHand && rightHand) updateScale(leftHand, rightHand);
+        else scale = 1;
+      }
+
+      function getHands(results) {
+          let leftHand = null, rightHand = null;
+          if (results.multiHandedness.length > 1) {
+              if(results.multiHandedness[0].label === 'Left') {
+                  leftHand = results.multiHandLandmarks[0];
+                  rightHand = results.multiHandLandmarks[1];
+              } else {
+                  leftHand = results.multiHandLandmarks[1];
+                  rightHand = results.multiHandLandmarks[0];
+              }
+          } else if (results.multiHandedness.length === 1) {
+              if(results.multiHandedness[0].label === 'Left') leftHand = results.multiHandLandmarks[0];
+              else rightHand = results.multiHandLandmarks[0];
+          }
+          return [leftHand, rightHand];
+      }
+
+      function updateLerpFactor(hand) {
+        const palmBase = hand[0];
+        const fingerTips = [hand[8], hand[12], hand[16], hand[20]];
+        let totalDistance = fingerTips.reduce((sum, tip) => sum + Math.hypot(tip.x - palmBase.x, tip.y - palmBase.y, tip.z - palmBase.z), 0);
+        const avgDistance = totalDistance / fingerTips.length;
+        lerpFactor = 1 - Math.max(0, Math.min(1, (avgDistance - 0.1) / 0.15));
+      }
+
+      function handleRightHandGesture(hand) {
+        const isIndexExtended = hand[8].y < hand[6].y;
+        const isMiddleExtended = hand[12].y < hand[10].y;
+        const isRingExtended = hand[16].y < hand[14].y;
+        const isPinkyExtended = hand[20].y < hand[18].y;
+        const isThumbOut = hand[4].x < hand[3].x; // For right hand
+
+        const fingerCount = (isIndexExtended ? 1 : 0) + (isMiddleExtended ? 1 : 0) + (isRingExtended ? 1 : 0) + (isPinkyExtended ? 1 : 0);
+        
+        if (fingerCount > 0 && fingerCount <= 4) {
+            targetIndex = fingerCount - 1;
+        } else if (fingerCount === 0 && isThumbOut) { // Special case for thumb up might be needed
+            // Could add a gesture here
+        }
+
+        // 5 fingers (all fingers + thumb)
+        if (isIndexExtended && isMiddleExtended && isRingExtended && isPinkyExtended && isThumbOut) {
+            targetIndex = TEXTS.length; // The heart shape is after all the texts
+        }
+      }
+
+      function updateScale(leftHand, rightHand) {
+        const leftWrist = leftHand[0];
+        const rightWrist = rightHand[0];
+        const distance = Math.hypot(leftWrist.x - rightWrist.x, leftWrist.y - rightWrist.y);
+        scale = Math.max(0.5, Math.min(3, (distance / 0.4)));
+      }
+      
+      function animate() {
+        animationFrameId = requestAnimationFrame(animate);
+        
+        const elapsedTime = clock.getElapsedTime();
+        const textTarget = targetPositions[targetIndex];
+
+        if (particles && textTarget) {
+          const positions = particleGeometry.attributes.position.array;
+          for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const i3 = i * 3;
+            
+            const textVec = textTarget[i];
+            const galaxyVec = galaxyPositions[i];
+            
+            const x = THREE.MathUtils.lerp(textVec.x, galaxyVec.x, lerpFactor);
+            const y = THREE.MathUtils.lerp(textVec.y, galaxyVec.y, lerpFactor);
+            const z = THREE.MathUtils.lerp(textVec.z, galaxyVec.z, lerpFactor);
+            
+            positions[i3] = THREE.MathUtils.lerp(positions[i3], x, 0.05);
+            positions[i3 + 1] = THREE.MathUtils.lerp(positions[i3 + 1], y, 0.05);
+            positions[i3 + 2] = THREE.MathUtils.lerp(positions[i3 + 2], z, 0.05);
+          }
+          particleGeometry.attributes.position.needsUpdate = true;
+          
+          particles.scale.set(scale, scale, scale);
+          particles.rotation.y = elapsedTime * 0.05 * lerpFactor;
+        }
+
+        renderer.render(scene, camera);
+      }
+
+      async function main() {
+        updateStatus('Loading 3D Scene...');
+        initThree();
+        updateStatus('Loading Particle Data...');
+        await generateAllTargetPositions();
+        initParticles();
+        updateStatus('Initializing Camera...');
+        initMediaPipe();
+        animate();
+      }
+      
+      window.addEventListener('beforeunload', () => {
+          if (animationFrameId !== -1) cancelAnimationFrame(animationFrameId);
+          if (mediaPipeCamera) mediaPipeCamera.stop();
+          if (renderer) renderer.dispose();
+      });
+
+      main();
+    });
+  </script>
+</body>
+</html>
